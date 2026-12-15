@@ -1,10 +1,13 @@
 #include "tools.h"
 #include "cuda.h"
+#include "xxh3/page_hash_core.cuh"
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 __global__ void compare_pages_kernel(const uint4* a, const uint4* b, size_t size, unsigned int* result) {
     size_t index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -49,6 +52,106 @@ bool gpu_pages_equal(unsigned long long a, unsigned long long b, size_t size) {
     unsigned int different;
     if (cudaMemcpyAsync(&different, buffer.result, sizeof(different), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
     return cudaStreamSynchronize(stream) == cudaSuccess && different == 0;
+}
+
+namespace {
+
+struct Xxh3Batch {
+    unsigned long long pages[gksm::xxh3::kBatch];
+    uint64_t hashes[gksm::xxh3::kBatch];
+};
+
+struct Xxh3Buffer {
+    CUcontext context = nullptr;
+    unsigned long long id = 0;
+    Xxh3Batch* batch = nullptr;
+
+    ~Xxh3Buffer() {
+        CUcontext previous;
+        unsigned long long current_id;
+        if (batch && cuCtxGetId(context, &current_id) == CUDA_SUCCESS && current_id == id &&
+            cuCtxPushCurrent(context) == CUDA_SUCCESS) {
+            cudaFree(batch);
+            cuCtxPopCurrent(&previous);
+        }
+    }
+};
+
+__global__ void gpu_xxh3_pages_kernel(Xxh3Batch* batch, int count) {
+    using namespace gksm::xxh3;
+    const int page = threadIdx.x / kLanes;
+    const int lane = threadIdx.x % kLanes;
+    const unsigned mask = __ballot_sync(kMask, page < count);
+    if (page >= count) return;
+    const auto* data = reinterpret_cast<const ulonglong2*>(batch->pages[page]);
+    const uint64_t hash = hash_page(data, lane, mask);
+    if (lane == 0) batch->hashes[page] = hash;
+}
+
+}  // namespace
+
+bool gpu_xxh3_supports_page_size(size_t page_size) {
+    return page_size == gksm::xxh3::kPageSize;
+}
+
+std::vector<std::string> gpu_xxh3_hash_batch(const unsigned long long* pages,
+                                            size_t page_size, size_t num_pages) {
+    using namespace gksm::xxh3;
+    if (num_pages == 0 || !pages || !gpu_xxh3_supports_page_size(page_size)) return {};
+    if (std::any_of(pages, pages + num_pages, [](unsigned long long page) {
+            return page == 0 || page % alignof(ulonglong2) != 0;
+        })) return {};
+
+    CUcontext context;
+    unsigned long long id;
+    if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || !context ||
+        cuCtxGetId(context, &id) != CUDA_SUCCESS) return {};
+
+    // Scanner and memcpy hooks can call this on different threads. Submit
+    // only one hash block at a time per process, even across those callers.
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+    thread_local std::map<unsigned long long, Xxh3Buffer> buffers;
+    auto& buffer = buffers[id];
+    buffer.context = context;
+    buffer.id = id;
+    if (!buffer.batch && cudaMalloc(&buffer.batch, sizeof(Xxh3Batch)) != cudaSuccess) return {};
+
+    std::vector<std::string> results;
+    results.reserve(num_pages);
+    std::array<uint64_t, kBatch> hashes;
+    const cudaStream_t stream = cudaStreamPerThread;
+    for (size_t first = 0; first < num_pages;) {
+        const int count = static_cast<int>(std::min(num_pages - first, size_t(kBatch)));
+        cudaError_t status = cudaMemcpyAsync(buffer.batch->pages, pages + first,
+            count * sizeof(*pages), cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess) {
+            gpu_xxh3_pages_kernel<<<1, kThreads, 0, stream>>>(buffer.batch, count);
+            status = cudaGetLastError();
+        }
+        if (status == cudaSuccess) {
+            status = cudaMemcpyAsync(hashes.data(), buffer.batch->hashes,
+                count * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream);
+        }
+        const cudaError_t finished = cudaStreamSynchronize(stream);
+        if (status != cudaSuccess || finished != cudaSuccess) {
+            fprintf(stderr, "GPU XXH3 hash failed: %s\n",
+                    cudaGetErrorString(status != cudaSuccess ? status : finished));
+            return {};
+        }
+        for (int i = 0; i < count; ++i) {
+            char hex[17];
+            snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hashes[i]));
+            results.emplace_back(hex, 16);
+        }
+        first += count;
+    }
+    return results;
+}
+
+std::string gpu_xxh3_hash_single(unsigned long long page, size_t page_size) {
+    auto hashes = gpu_xxh3_hash_batch(&page, page_size, 1);
+    return hashes.empty() ? std::string{} : std::move(hashes.front());
 }
 
 std::string current_time() {
@@ -1051,6 +1154,14 @@ bool parse_config_file(const std::string& filename, HookConfig& config) {
             config.stable_threshold = parse_int(value, 2);
         } else if (key == "max_batch_size") {
             config.max_batch_size = parse_int(value, 64);
+        } else if (key == "hash_backend") {
+            if (value == "xxh3") {
+                config.hash_backend = PageHashBackend::Xxh3;
+            } else if (value == "legacy") {
+                config.hash_backend = PageHashBackend::Legacy;
+            } else {
+                fprintf(stderr, "Unknown hash_backend '%s' at line %d\n", value.c_str(), line_num);
+            }
         } else if (key == "verbose_logging") {
             config.verbose_logging = parse_bool(value);
         } else if (key == "enable_statistics") {
@@ -1092,6 +1203,7 @@ void print_config(HookConfig g_hook_config) {
     printf("Boot Scan Interval: %d ms\n", g_hook_config.boot_scan_interval_ms);
     printf("Stable Threshold: %d\n", g_hook_config.stable_threshold);
     printf("Max Batch Size: %d\n", g_hook_config.max_batch_size);
+    printf("Hash Backend: %s\n", g_hook_config.hash_backend == PageHashBackend::Xxh3 ? "xxh3" : "legacy");
     printf("Verbose Logging: %s\n", g_hook_config.verbose_logging ? "Enabled" : "Disabled");
     printf("Statistics: %s\n", g_hook_config.enable_statistics ? "Enabled" : "Disabled");
     printf("Userfault FD Path: %s\n", g_hook_config.userfault_fd_path);

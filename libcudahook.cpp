@@ -39,6 +39,15 @@ static std::map<int, CUcontext> g_device_contexts;
 static std::map<int, bool> g_userfault_registered_devices;
 static std::map<int, bool> g_missing_ctx_warnings;
 
+static bool use_xxh3_hash() {
+    return g_hook_config.hash_backend == PageHashBackend::Xxh3;
+}
+
+static std::string hash_device_page(CUdeviceptr page) {
+    return use_xxh3_hash() ? gpu_xxh3_hash_single(page, g_page_size)
+                          : gpu_fast_hash_single(page, g_page_size);
+}
+
 int get_current_device_id() {
     CUdevice cu_device = -1;
     CUresult res = cuCtxGetDevice(&cu_device);
@@ -174,6 +183,10 @@ static void init_hook() {
     
     printf("Initializing CUDA Driver API Hook...\n");
     init_hook_api();
+    if (use_xxh3_hash() && !gpu_xxh3_supports_page_size(g_page_size)) {
+        fprintf(stderr, "hash_backend=xxh3 requires 2 MiB pages, using legacy page hashes\n");
+        g_hook_config.hash_backend = PageHashBackend::Legacy;
+    }
     printf("CUDA Driver API Hook initialized, Page Size: %s, pid: %d, ppid:%d\n", format_bytes(g_page_size).c_str(), g_dedup_pid, getppid());
     
     printf("Initializing ipc...\n");
@@ -283,13 +296,14 @@ void* background_scan_thread(void* arg) {
                     page_ptrs.push_back(static_cast<unsigned long long>(va));
                 }
 
-                {
-                    ScopedTimer t_hook(API_HASH_XXH64_GPU_BATCH);
-                    batch_results = gpu_fast_hash_batch(page_ptrs.data(), g_page_size, batch_pages.size());
-                }
+                const bool xxh3 = use_xxh3_hash();
+                ScopedTimer t_hook(xxh3 ? API_HASH_XXH3_GPU_BATCH : API_HASH_XXH64_GPU_BATCH);
+                batch_results = xxh3 ? gpu_xxh3_hash_batch(page_ptrs.data(), g_page_size, page_ptrs.size())
+                                     : gpu_fast_hash_batch(page_ptrs.data(), g_page_size, page_ptrs.size());
             } else {
-                batch_results.push_back(gpu_fast_hash_single(batch_pages[0], g_page_size));
+                batch_results.push_back(hash_device_page(batch_pages[0]));
             }
+            if (batch_results.size() != batch_pages.size()) continue;
 
             for (size_t j = 0; j < batch_pages.size(); j++) {
                 CUdeviceptr va = batch_pages[j];
@@ -1049,9 +1063,11 @@ void init_background_scan() {
 }
 
 void init_shared_memory() {
-    const char* SHM_NAME = g_hook_config.shared_memory_name;
+    // Digests differ between backends. Keep their candidate and shared-page tables separate.
+    std::string shm_name = g_hook_config.shared_memory_name;
+    if (use_xxh3_hash()) shm_name += "_xxh3";
     size_t shm_size = sizeof(SharedMemory);
-    int shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
+    int shm_fd = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0666);
     if (shm_fd == -1) {
         perror("shm_open failed");
         exit(EXIT_FAILURE);
@@ -1188,8 +1204,9 @@ bool try_deduplicate_page(CUdeviceptr va, const void * data, size_t size, const 
     std::string hash_str;
     {
         //ScopedTimer t_hook(API_HASH_XXH64_GPU); 
-        hash_str = gpu_fast_hash_single(va, g_page_size);
+        hash_str = hash_device_page(va);
     }
+    if (hash_str.empty()) return false;
     const char* hash = hash_str.c_str();
     if (current_hash != NULL) {
         if (strcmp(current_hash, hash) != 0) {
@@ -2373,7 +2390,7 @@ __attribute__((destructor)) void cleanup() {
     if (g_shared_memory) {
         printf("Cleaning up shared memory...\n");
         munmap(g_shared_memory, sizeof(SharedMemory));
-        shm_unlink("/cuda_dedup_shared");
+        if (!use_xxh3_hash()) shm_unlink("/cuda_dedup_shared");
     }
     printf("close userfault_fd\n");
     close(userfault_fd);

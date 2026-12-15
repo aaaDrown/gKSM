@@ -79,6 +79,7 @@ enum ApiId {
     API_HASH_XXH64,
     API_HASH_XXH64_GPU,
     API_HASH_XXH64_GPU_BATCH,
+    API_HASH_XXH3_GPU_BATCH,
     API_ULTRA_FAST_HASH_GPU,
     API_BLOOM_FILTER_CHECK,
     API_BACKGROUND_SCAN,
@@ -141,12 +142,15 @@ static const char* g_api_names[API_COUNT] = {
     "hash_xxh64",
     "hash_xxh64_gpu",
     "hash_xxh64_gpu_batch",
+    "hash_xxh3_gpu_batch",
     "ultra_fast_hash_gpu",
     "bloom_filter_check",
     "background_scan",
     "cuCtxSynchronize",
     "find_page_by_hash"
 };
+
+enum class PageHashBackend { Legacy, Xxh3 };
 
 typedef struct {
     bool enable_deduplication;      // 是否启用去重
@@ -167,6 +171,7 @@ typedef struct {
     int max_scan_pages;              // 每次扫描的显存页数量上限
     char* hook_path;
     char* orig_path;
+    PageHashBackend hash_backend = PageHashBackend::Legacy;
 } HookConfig;
 
 //extern HookConfig g_hook_config;
@@ -178,6 +183,10 @@ std::string fast_hash(const void* data, size_t size);
 bool gpu_pages_equal(unsigned long long a, unsigned long long b, size_t size);
 std::string gpu_fast_hash_single(unsigned long long d_data, size_t size);
 std::vector<std::string> gpu_fast_hash_batch(unsigned long long* pages, size_t page_size, size_t num_pages);
+bool gpu_xxh3_supports_page_size(size_t page_size);
+std::string gpu_xxh3_hash_single(unsigned long long page, size_t page_size);
+std::vector<std::string> gpu_xxh3_hash_batch(const unsigned long long* pages,
+                                            size_t page_size, size_t num_pages);
 std::vector<std::string> gpu_fast_hash_batch_opt(unsigned long long* pages, size_t page_size, size_t num_pages);
 std::vector<std::string> gpu_fast_hash_batch_opt2(unsigned long long* pages, size_t page_size, size_t num_pages);
 bool parse_config_file(const std::string& filename, HookConfig& config);
